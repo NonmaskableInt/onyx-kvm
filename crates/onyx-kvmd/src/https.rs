@@ -5,7 +5,7 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -34,6 +34,8 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_IDENTITY_BYTES: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
+// Reconnect before the broker’s 30-second idle cleanup.
+const HID_CONNECTION_REUSE: Duration = Duration::from_secs(25);
 const HID_SOCKET: &str = "/run/onyx-kvm/hid.sock";
 const HID_ENABLED_PATH: &str = "/run/onyx-kvm/hid-enabled";
 const VIDEO_SOCKET: &str = "/run/onyx-kvm/video.sock";
@@ -99,7 +101,15 @@ fn set_gate_file(path: &str, enable: bool) -> io::Result<()> {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 pub fn apply_feature_state(state: &FeatureState) -> io::Result<()> {
     set_gate_file(VIDEO_ENABLED_PATH, state.video)?;
-    set_gate_file(HID_ENABLED_PATH, state.hid)?;
+    if state.hid {
+        set_gate_file(HID_ENABLED_PATH, true)?;
+    } else {
+        let mut connection = HID_CONNECTION
+            .lock()
+            .map_err(|_| io::Error::other("HID connection lock poisoned"))?;
+        set_gate_file(HID_ENABLED_PATH, false)?;
+        *connection = None;
+    }
     set_gate_file(AUDIO_OUTPUT_ENABLED_PATH, state.speaker)?;
     set_gate_file(AUDIO_CAPTURE_ENABLED_PATH, state.microphone)?;
 
@@ -147,32 +157,76 @@ pub fn init_features_from_disk() {
 static PAIRING_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 const MAX_PAIRING_ATTEMPTS: usize = 3;
 
-struct BrokerHid;
+struct HidConnection {
+    owner: ring::digest::Digest,
+    stream: UnixStream,
+    last_report: Instant,
+}
+
+static HID_CONNECTION: Mutex<Option<HidConnection>> = Mutex::new(None);
+
+struct BrokerHid {
+    owner: ring::digest::Digest,
+}
 
 impl BrokerHid {
-    fn send(report_type: u8, report: &[u8]) -> io::Result<()> {
-        let mut stream = UnixStream::connect(HID_SOCKET)?;
-        stream.set_read_timeout(Some(TIMEOUT))?;
-        stream.set_write_timeout(Some(TIMEOUT))?;
+    fn send(&self, report_type: u8, report: &[u8]) -> io::Result<()> {
+        let mut active = HID_CONNECTION
+            .lock()
+            .map_err(|_| io::Error::other("HID connection lock poisoned"))?;
+        self.send_on(&mut active, Path::new(HID_SOCKET), report_type, report)
+    }
+
+    fn send_on(
+        &self,
+        active: &mut Option<HidConnection>,
+        socket: &Path,
+        report_type: u8,
+        report: &[u8],
+    ) -> io::Result<()> {
+        let mut connection = match active.take() {
+            Some(connection)
+                if connection.owner.as_ref() == self.owner.as_ref()
+                    && connection.last_report.elapsed() < HID_CONNECTION_REUSE =>
+            {
+                connection
+            }
+            previous => {
+                // A different grant takes over only after the old socket closes.
+                drop(previous);
+                let stream = UnixStream::connect(socket)?;
+                stream.set_read_timeout(Some(TIMEOUT))?;
+                stream.set_write_timeout(Some(TIMEOUT))?;
+                HidConnection {
+                    owner: self.owner,
+                    stream,
+                    last_report: Instant::now(),
+                }
+            }
+        };
         let length = u8::try_from(report.len()).map_err(|_| invalid("invalid HID length"))?;
-        stream.write_all(&[b'C', b'K', 1, report_type, length])?;
-        stream.write_all(report)?;
+        connection
+            .stream
+            .write_all(&[b'C', b'K', 1, report_type, length])?;
+        connection.stream.write_all(report)?;
         let mut acknowledgement = [0_u8; 1];
-        stream.read_exact(&mut acknowledgement)?;
+        connection.stream.read_exact(&mut acknowledgement)?;
         if acknowledgement != [0] {
             return Err(invalid("invalid HID broker acknowledgement"));
         }
+        connection.last_report = Instant::now();
+        *active = Some(connection);
         Ok(())
     }
 }
 
 impl HidTransport for BrokerHid {
     fn send_keyboard(&self, report: [u8; 8]) -> io::Result<()> {
-        Self::send(1, &report)
+        self.send(1, &report)
     }
 
     fn send_pointer(&self, report: [u8; 4]) -> io::Result<()> {
-        Self::send(2, &report)
+        self.send(2, &report)
     }
 }
 
@@ -1301,7 +1355,16 @@ fn handle(
         return respond(stream, 202, "application/json", b"", None);
     }
     let grant = claims.as_grant();
-    let hid = BrokerHid;
+    let hid = BrokerHid {
+        owner: ring::digest::digest(
+            &ring::digest::SHA256,
+            request
+                .authorization
+                .as_deref()
+                .unwrap_or_default()
+                .as_bytes(),
+        ),
+    };
     let video = BrokerVideo;
     let audio_capture = BrokerAudioCapture;
     let audio_output = BrokerAudioOutput;
@@ -2118,6 +2181,42 @@ fn respond<W: Write>(
 mod tests {
     use super::{FAVICON_SVG, MAX_HEADER_BYTES, read_request, respond};
     use std::io::Cursor;
+
+    #[test]
+    fn hid_reports_from_the_same_grant_share_the_broker_socket() -> std::io::Result<()> {
+        use super::{BrokerHid, HidConnection, TIMEOUT};
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            path::Path,
+            time::Instant,
+        };
+
+        let (stream, mut broker) = UnixStream::pair()?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        broker.set_read_timeout(Some(TIMEOUT))?;
+        let owner = ring::digest::digest(&ring::digest::SHA256, b"test grant");
+        let hid = BrokerHid { owner };
+        let mut active = Some(HidConnection {
+            owner,
+            stream,
+            last_report: Instant::now(),
+        });
+
+        broker.write_all(&[0, 0])?;
+        // There is no listener here, so reopening the connection would fail.
+        hid.send_on(&mut active, Path::new(""), 1, &[0, 0, 4, 0, 0, 0, 0, 0])?;
+        hid.send_on(&mut active, Path::new(""), 2, &[1, 5, 0, 0])?;
+        let mut received = [0; 22];
+        broker.read_exact(&mut received)?;
+        assert_eq!(
+            received,
+            [
+                b'C', b'K', 1, 1, 8, 0, 0, 4, 0, 0, 0, 0, 0, b'C', b'K', 1, 2, 4, 1, 5, 0, 0
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn parses_bounded_request() {

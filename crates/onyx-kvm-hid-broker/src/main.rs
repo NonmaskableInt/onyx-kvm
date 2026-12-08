@@ -6,7 +6,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
+const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SOCKET: &str = "/run/onyx-kvm/hid.sock";
 const DEFAULT_ENABLE: &str = "/run/onyx-kvm/hid-enabled";
 const DEFAULT_KEYBOARD: &str = "/dev/hidg0";
@@ -73,11 +75,22 @@ fn run(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
-fn serve(mut stream: UnixStream, config: &Config) -> io::Result<()> {
+fn serve(stream: UnixStream, config: &Config) -> io::Result<()> {
     authenticate_peer(&stream)?;
-    let mut keyboard = open_device(&config.keyboard)?;
-    let mut pointer = open_device(&config.pointer)?;
-    let result = serve_frames(&mut stream, config, &mut keyboard, &mut pointer);
+    stream.set_read_timeout(Some(CONTROL_IDLE_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONTROL_IDLE_TIMEOUT))?;
+    let keyboard = open_device(&config.keyboard)?;
+    let pointer = open_device(&config.pointer)?;
+    serve_reports(stream, &config.enable, keyboard, pointer)
+}
+
+fn serve_reports(
+    mut stream: UnixStream,
+    enable: &Path,
+    mut keyboard: impl Write,
+    mut pointer: impl Write,
+) -> io::Result<()> {
+    let result = serve_frames(&mut stream, enable, &mut keyboard, &mut pointer);
     let keyboard_release = keyboard.write_all(&[0_u8; 8]);
     let pointer_release = pointer.write_all(&[0_u8; 4]);
     result.and(keyboard_release).and(pointer_release)
@@ -109,15 +122,24 @@ fn open_device(path: &Path) -> io::Result<File> {
 
 fn serve_frames(
     stream: &mut UnixStream,
-    config: &Config,
-    keyboard: &mut File,
-    pointer: &mut File,
+    enable: &Path,
+    keyboard: &mut impl Write,
+    pointer: &mut impl Write,
 ) -> io::Result<()> {
     loop {
         let mut header = [0_u8; 5];
         match stream.read_exact(&mut header) {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(());
+            }
             Err(error) => return Err(error),
         }
         let payload_len = usize::from(header[4]);
@@ -130,7 +152,7 @@ fn serve_frames(
         let mut frame = [0_u8; MAX_FRAME_LEN];
         frame[..header.len()].copy_from_slice(&header);
         stream.read_exact(&mut frame[header.len()..header.len() + payload_len])?;
-        let enabled = config.enable.is_file();
+        let enabled = enable.is_file();
         let report = decode_and_authorize(&frame[..header.len() + payload_len], enabled)
             .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
         match report.bytes() {
@@ -138,5 +160,60 @@ fn serve_frames(
             ReportBytes::Pointer(bytes) => pointer.write_all(&bytes)?,
         }
         stream.write_all(&[0])?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releases_held_inputs_on_disconnect_without_releasing_between_reports() -> io::Result<()> {
+        check_held_input_cleanup(None)
+    }
+
+    #[test]
+    fn releases_held_inputs_when_the_client_goes_idle() -> io::Result<()> {
+        check_held_input_cleanup(Some(Duration::from_secs(1)))
+    }
+
+    fn check_held_input_cleanup(idle_timeout: Option<Duration>) -> io::Result<()> {
+        let (mut client, broker) = UnixStream::pair()?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        broker.set_read_timeout(idle_timeout)?;
+        let worker = std::thread::spawn(move || {
+            let mut keyboard = Vec::new();
+            let mut pointer = Vec::new();
+            let enable = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+            serve_reports(broker, enable, &mut keyboard, &mut pointer)?;
+            Ok::<_, io::Error>((keyboard, pointer))
+        });
+
+        let key_down = [0, 0, 4, 0, 0, 0, 0, 0];
+        let key_up = [0; 8];
+        let drag = [1, 5, 0, 0];
+        for (kind, payload) in [
+            (1, key_down.as_slice()),
+            (2, drag.as_slice()),
+            (1, key_up.as_slice()),
+            (1, key_down.as_slice()),
+        ] {
+            let len = u8::try_from(payload.len()).map_err(io::Error::other)?;
+            client.write_all(&[b'C', b'K', 1, kind, len])?;
+            client.write_all(payload)?;
+            let mut ack = [1];
+            client.read_exact(&mut ack)?;
+            assert_eq!(ack, [0]);
+        }
+        if idle_timeout.is_none() {
+            drop(client);
+        }
+
+        let (keyboard, pointer) = worker
+            .join()
+            .map_err(|_| io::Error::other("broker thread panicked"))??;
+        assert_eq!(keyboard, [key_down, key_up, key_down, key_up].concat());
+        assert_eq!(pointer, [drag, [0; 4]].concat());
+        Ok(())
     }
 }

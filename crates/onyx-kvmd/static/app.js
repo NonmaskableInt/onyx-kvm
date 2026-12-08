@@ -1765,6 +1765,7 @@ async function connectToken() {
 }
 
 function disconnect() {
+  releaseAll();
   stopStream();
   token = '';
   localStorage.removeItem('onyx_token');

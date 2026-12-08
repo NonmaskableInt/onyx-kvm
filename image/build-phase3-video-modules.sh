@@ -108,10 +108,11 @@ fi
         done
         rm -rf "$v2/vcodec/hal/mars"
         cp -a "$v2/vcodec.sdk-orig/hal/mars" "$v2/vcodec/hal/mars"
-        for d in vcodec jpeg cvi_vc_drv; do
-            ( cd "$v2/$d" && make CVIARCH=MARS CVIARCH_L=mars \
-                  KERNEL_DIR="$kernel" all )
-        done
+        ( cd "$v2/vcodec" && make CVIARCH=MARS CVIARCH_L=mars KERNEL_DIR="$kernel" all )
+        # The pinned JPEG driver supplies the CV181x HAL. The SG200x board
+        # uses the same JPEG device-tree compatible, registers and clocks.
+        ( cd "$v2/jpeg" && make CVIARCH=MARS CVIARCH_L=cv181x KERNEL_DIR="$kernel" all )
+        ( cd "$v2/cvi_vc_drv" && make CVIARCH=MARS CVIARCH_L=mars KERNEL_DIR="$kernel" all )
         cp "$v2/vcodec/mars_vcodec.ko" "$v2/jpeg/soph_jpeg.ko" \
            "$v2/cvi_vc_drv/cvi_vc_driver.ko" "$ko/"
 

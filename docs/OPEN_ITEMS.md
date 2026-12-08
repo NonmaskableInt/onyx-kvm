@@ -77,7 +77,7 @@ Patch 0028 targets the separate sophgo-osdrv tree, not the pinned SDK. `apply-ph
 - Identical except the embedded kernel build stamp: `soph_base`, `soph_vpss`, `cvi_vc_driver`.
 - **Different: `soph_mipi_rx`.** The shipped module has fewer diagnostic parameters than the repository patch stack produces (it lacks `cif_diagnostic_full_readback`, `cif_diagnostic_stock_rx0n_mclk1` and others, but has the patch 0027 wording). Its exact source state is not recorded. The rebuilt module adds diagnostic parameters that default off, and video capture was confirmed on hardware with it (v82 and v85, 2026-10-20). The build recipe is now complete in the repository: `build-phase3-video-modules.sh`, `build-phase3-middleware.sh` and `build-phase1-bootchain.sh`; only the TinyALSA archive is still staged by hand.
 
-Recipe notes: `mars_vcodec` is built from the osdrv `vcodec` sources plus the SDK's `vcodec/hal/mars`; `soph_jpeg` and `cvi_vc_driver` come from osdrv with `CVIARCH_L=mars`; the SDK's prebuilt `soph_jpeg.ko` is not used.
+Recipe notes: `mars_vcodec` is built from the osdrv `vcodec` sources plus the SDK's `vcodec/hal/mars`. The pinned osdrv tree supplies the CV181x HAL for `soph_jpeg` and builds `cvi_vc_driver` with `CVIARCH_L=mars`. The SDK declares identical JPEG device-tree resources for SG200x and CV181x.
 
 ### B4 (P2): release hardening not started — DOCUMENTED / IN PROGRESS
 
