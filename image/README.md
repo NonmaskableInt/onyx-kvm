@@ -152,10 +152,22 @@ Only step 0 touches the network.
 | 4 | `build-phase3-video-modules.sh OUTPUT_DIR` | the nine video modules and `coda980.bin` (also builds the kernel out of tree) |
 | 5 | `build-phase3-middleware.sh` | `libsys.a` and `libvpu.a` in the work volume |
 | 6 | `build-phase3-raw-frame-probe.sh`, `build-phase3a-capture-probe.sh`, `build-phase3a-playback-probe.sh`, `build-lt6911uxc-edid-programmer.sh` | probes and EDID programmer in versioned `out/` directories |
-| 7 | `ONYX_KVM_VIDEO_MODULE_DIR=<step 4 output> ONYX_KVM_CONFIG_PROFILE=product build-phase1-rootfs.sh` | audited ext4 rootfs (runs `audit-rootfs.sh` and the debugfs ownership audits) |
+| 7 | `ONYX_KVM_VIDEO_MODULE_DIR=<step 4 output> ONYX_KVM_IDENTITY_DIR=<device identity> ONYX_KVM_CONFIG_PROFILE=product build-phase1-rootfs.sh` | audited ext4 rootfs (runs `audit-rootfs.sh` and the debugfs ownership audits) |
 | 8 | `build-phase1-bootchain.sh` | U-Boot, `fip.bin` and the device tree in the work volume |
 | 9 | `package-phase1.sh`, `assemble-phase1-image.sh` | `boot.sd`, `rootfs.ext4`, `fip.bin`, `onyx-kvm-phase1.img` and `SHA256SUMS` |
 | 10 | `detect-target-disk.py`, flash, read back, `verify-sd-image.py` | embedded FIP, FIT and rootfs verified from the card |
+| 11 | `clean-image-artifacts.sh PATH_TO_IMAGE.img` | verified image retained, packaging intermediates removed |
+
+Run step 11 after any SD card read-back. Pass the actual image file when
+the assembler also creates an `onyx-kvm-phase1.img` symlink. The cleanup
+removes the partition artifacts, FIT recipe, checksum manifest and matching
+symlink from the package directory. The Buildroot download cache and work
+volume remain available for future builds.
+
+For a fresh development device, run `generate-development-identity.sh`
+before step 7 and pass its output directory as `ONYX_KVM_IDENTITY_DIR`.
+Keep that directory and the image private. The root filesystem embeds the
+device's TLS and token-signing keys.
 
 Set `ONYX_KVM_ALLOW_UNRESOLVED_SOURCES=1` for development builds until the
 license grants in [../docs/OPEN_ITEMS.md](../docs/OPEN_ITEMS.md) B1 are

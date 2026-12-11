@@ -155,10 +155,10 @@ function updateSubsystemStatus(state) {
   }
 }
 
-async function mcp(method, params) {
+async function mcp(method, params, authorization = token) {
   const response = await fetch('/mcp', {
     method: 'POST',
-    headers: {'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json'},
+    headers: {'Authorization': `Bearer ${authorization}`, 'Content-Type': 'application/json'},
     body: JSON.stringify({jsonrpc: '2.0', id: nextId++, method, params})
   });
   if (!response.ok) throw new Error(`Request rejected (${response.status})`);
@@ -1026,7 +1026,9 @@ let accumDx = 0;
 let accumDy = 0;
 let pointerSpeed = 1.0;
 let keyInFlight = false;
-let pendingKeyReport = null;
+const pendingKeyReports = [];
+const MAX_PENDING_KEY_REPORTS = 64;
+const KEYBOARD_RELEASE = [0, 0, 0, 0, 0, 0, 0, 0];
 let wakeInFlight = false;
 let keepAwakeEnabled = false;
 let lastUserActivityTs = performance.now();
@@ -1200,32 +1202,42 @@ function sendKeyReport() {
   while (keys.length < 6) keys.push(0);
   const report = [modifiers, 0, ...keys];
 
-  if (keyInFlight) {
-    pendingKeyReport = report;
+  if (pendingKeyReports.length >= MAX_PENDING_KEY_REPORTS) {
+    releaseAll();
+    showToast('Keyboard input fell behind. Keys released.');
     return;
   }
-  keyInFlight = true;
+  pendingKeyReports.push({report, authorization: token});
+  flushKeyReports();
+}
 
-  mcp('tools/call', {
-    name: 'kvm.keyboard.send',
-    arguments: {report}
-  }).catch(() => {}).finally(() => {
-    keyInFlight = false;
-    if (pendingKeyReport) {
-      const nextReport = pendingKeyReport;
-      pendingKeyReport = null;
-      if (token && hidActive) {
-        keyInFlight = true;
-        mcp('tools/call', {
+async function flushKeyReports() {
+  if (keyInFlight) return;
+  keyInFlight = true;
+  try {
+    while (pendingKeyReports.length) {
+      const {report, authorization, recovery = false} = pendingKeyReports.shift();
+      try {
+        const result = await mcp('tools/call', {
           name: 'kvm.keyboard.send',
-          arguments: {report: nextReport}
-        }).catch(() => {}).finally(() => {
-          keyInFlight = false;
-          if (pendingKeyReport) sendKeyReport();
-        });
+          arguments: {report}
+        }, authorization);
+        if (result?.isError) throw new Error('Keyboard report rejected');
+      } catch {
+        if (authorization !== token) continue;
+        pressedKeys.clear();
+        modifiers = 0;
+        pendingKeyReports.length = 0;
+        showToast('Keyboard input interrupted');
+        // A failed acknowledgement can leave a previous key held.
+        if (!recovery) {
+          pendingKeyReports.push({report: KEYBOARD_RELEASE, authorization, recovery: true});
+        }
       }
     }
-  });
+  } finally {
+    keyInFlight = false;
+  }
 }
 
 function releaseAll() {
@@ -1238,9 +1250,10 @@ function releaseAll() {
   pendingWheel = 0;
   accumDx = 0;
   accumDy = 0;
-  pendingKeyReport = null;
+  pendingKeyReports.length = 0;
   if (!token) return;
-  mcp('tools/call', {name: 'kvm.keyboard.send', arguments: {report: [0,0,0,0,0,0,0,0]}}).catch(() => {});
+  pendingKeyReports.push({report: KEYBOARD_RELEASE, authorization: token});
+  flushKeyReports();
   mcp('tools/call', {name: 'kvm.pointer.send', arguments: {report: [0,0,0,0]}}).catch(() => {});
 }
 
@@ -1262,25 +1275,25 @@ function initInputHandlers() {
     if (menuOpen) return;
     e.preventDefault();
     lastUserActivityTs = performance.now();
+    if (e.repeat) return;
     if (inStandby) {
       wakeTarget();
       return;
     }
     if (MOD_MAP[e.code]) modifiers |= MOD_MAP[e.code];
     else if (KEY_MAP[e.code]) pressedKeys.add(KEY_MAP[e.code]);
+    else return;
     sendKeyReport();
   }, { passive: false });
 
   window.addEventListener('keyup', (e) => {
-    if (!hidActive || !token) return;
-    if (isEditingText(e)) return;
-    if (document.body.classList.contains('unauth')) return;
-    if (menuOpen) return;
+    const modifier = MOD_MAP[e.code];
+    const key = KEY_MAP[e.code];
+    // A key captured in the viewport still needs a release if focus moved.
+    if (!((modifiers & modifier) || pressedKeys.has(key))) return;
     e.preventDefault();
-    lastUserActivityTs = performance.now();
-    if (inStandby) return;
-    if (MOD_MAP[e.code]) modifiers &= ~MOD_MAP[e.code];
-    else if (KEY_MAP[e.code]) pressedKeys.delete(KEY_MAP[e.code]);
+    if (modifier) modifiers &= ~modifier;
+    else pressedKeys.delete(key);
     sendKeyReport();
   }, { passive: false });
 
@@ -1765,6 +1778,7 @@ async function connectToken() {
 }
 
 function disconnect() {
+  releaseAll();
   stopStream();
   token = '';
   localStorage.removeItem('onyx_token');

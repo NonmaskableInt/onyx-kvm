@@ -15,8 +15,10 @@ processes:
 The broker protocol is intentionally non-extensible at this stage: a five-byte
 magic/version/type/length header followed by exactly eight keyboard bytes or
 four pointer bytes. Oversized, truncated, unknown, or version-mismatched frames
-are rejected. On client disconnect the broker writes zero reports to release
-all keys and pointer buttons.
+are rejected. The daemon reuses the local socket for successive reports from
+the same authenticated bearer. On socket disconnect or after 30 seconds
+without a report, the broker writes zero reports to release all keys and
+pointer buttons.
 
 Authorization is repeated at the privilege boundary. The broker maps its own
 operation type to the `kvm:control` scope and consults a local mutation-enable
