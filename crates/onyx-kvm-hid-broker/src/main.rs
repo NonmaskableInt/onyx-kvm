@@ -1,14 +1,16 @@
 use onyx_kvm_hid_broker::{MAX_FRAME_LEN, ReportBytes, decode_and_authorize};
 use std::env;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const REPORT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const REPORT_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 const DEFAULT_SOCKET: &str = "/run/onyx-kvm/hid.sock";
 const DEFAULT_ENABLE: &str = "/run/onyx-kvm/hid-enabled";
 const DEFAULT_KEYBOARD: &str = "/dev/hidg0";
@@ -91,8 +93,8 @@ fn serve_reports(
     mut pointer: impl Write,
 ) -> io::Result<()> {
     let result = serve_frames(&mut stream, enable, &mut keyboard, &mut pointer);
-    let keyboard_release = keyboard.write_all(&[0_u8; 8]);
-    let pointer_release = pointer.write_all(&[0_u8; 4]);
+    let keyboard_release = write_report(&mut keyboard, &[0; 8], REPORT_WRITE_TIMEOUT);
+    let pointer_release = write_report(&mut pointer, &[0; 4], REPORT_WRITE_TIMEOUT);
     result.and(keyboard_release).and(pointer_release)
 }
 
@@ -117,7 +119,41 @@ fn authenticate_peer(_stream: &UnixStream) -> io::Result<()> {
 }
 
 fn open_device(path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).open(path)
+    use rustix::fs::{Mode, OFlags, open};
+
+    open(
+        path,
+        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(io::Error::from)
+}
+
+fn write_report(device: &mut impl Write, report: &[u8], timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let retry_after = match device.write(report) {
+            Ok(written) if written == report.len() => return Ok(()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short HID report write",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => REPORT_RETRY_INTERVAL,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Duration::ZERO,
+            Err(error) => return Err(error),
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "USB HID endpoint stayed unavailable",
+            ));
+        }
+        std::thread::sleep(retry_after.min(remaining));
+    }
 }
 
 fn serve_frames(
@@ -156,8 +192,8 @@ fn serve_frames(
         let report = decode_and_authorize(&frame[..header.len() + payload_len], enabled)
             .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
         match report.bytes() {
-            ReportBytes::Keyboard(bytes) => keyboard.write_all(&bytes)?,
-            ReportBytes::Pointer(bytes) => pointer.write_all(&bytes)?,
+            ReportBytes::Keyboard(bytes) => write_report(keyboard, &bytes, REPORT_WRITE_TIMEOUT)?,
+            ReportBytes::Pointer(bytes) => write_report(pointer, &bytes, REPORT_WRITE_TIMEOUT)?,
         }
         stream.write_all(&[0])?;
     }
@@ -166,6 +202,52 @@ fn serve_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BusyEndpoint {
+        attempts: Vec<Vec<u8>>,
+        recover_after: usize,
+    }
+
+    impl Write for BusyEndpoint {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.attempts.push(bytes.to_vec());
+            if self.attempts.len() > self.recover_after {
+                Ok(bytes.len())
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn retries_the_whole_report_when_the_endpoint_recovers() -> io::Result<()> {
+        let mut endpoint = BusyEndpoint {
+            attempts: Vec::new(),
+            recover_after: 1,
+        };
+        let report = [1, 2, 0, 0];
+        write_report(&mut endpoint, &report, REPORT_WRITE_TIMEOUT)?;
+        assert_eq!(endpoint.attempts, [report, report]);
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_endpoint_returns_a_timeout() {
+        let mut endpoint = BusyEndpoint {
+            attempts: Vec::new(),
+            recover_after: usize::MAX,
+        };
+        let result = write_report(&mut endpoint, &[0; 8], Duration::ZERO);
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert_eq!(endpoint.attempts, [[0; 8]]);
+    }
 
     #[test]
     fn releases_held_inputs_on_disconnect_without_releasing_between_reports() -> io::Result<()> {
